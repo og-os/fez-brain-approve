@@ -11,4 +11,5 @@ pre { white-space: pre-wrap; word-break: break-word; background: #f6f6f6; paddin
 .entry { border-left: 3px solid #999; padding-left: .75rem; margin: .5rem 0; }
 .meta { color: #555; font-size: .9rem; }
 .notice { background: #fff6d6; border: 1px solid #d9b400; padding: .5rem; border-radius: 4px; }
+.qr { display: block; width: 12rem; height: 12rem; background: #fff; margin: .5rem 0; }
 [hidden] { display: none !important; }

@@ -4,7 +4,7 @@ import { ANON_KEY, APPROVE_URL as APPROVE_BASE, SUPABASE_URL } from "./config.js
 
 const $ = (id) => document.getElementById(id);
 const say = (t) => { $("status").textContent = t; };
-const show = (id) => { for (const s of ["signin", "passkey", "review"]) $(s).hidden = s !== id; };
+const show = (id) => { for (const s of ["signin", "second", "review"]) $(s).hidden = s !== id; };
 
 // Framing: GitHub Pages cannot send frame-ancestors, so a page that finds itself inside a frame shows nothing
 // you could click and never creates the Supabase client.
@@ -39,42 +39,48 @@ function el(tag, props = {}, ...kids) {
   return e;
 }
 
-async function step() {
+// The second step (Task 9 step 4b): an authenticator-app code (TOTP). Below aal2 the founder either types the
+// code of the authenticator already set up, or sets one up once (QR code + key, then a code) on this screen.
+let second = null; // { factorId, name } while the code form is waiting; name is set only while enrolling
+// Single-flight: a second call while one is running gets the running one (two overlapping runs could each enrol,
+// and the loser's clean-up would remove the factor whose QR code is on screen).
+let stepping = null;
+const step = () => (stepping ??= stepBody().finally(() => { stepping = null; }));
+async function stepBody() {
   const { data: { session } } = await sb.auth.getSession();
   if (!session) { show("signin"); say(""); return; }
   const { data: aal, error } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
   if (error) { say(visible(error.message)); return; }
   if (aal.currentLevel !== "aal2") {
-    const { data: f } = await sb.auth.mfa.listFactors();
-    const factor = (f?.all ?? []).find((x) => x.factor_type === "webauthn" && x.status === "verified");
-    show("passkey");
-    $("passkey-text").textContent = factor
-      ? "Confirm it is you with your passkey."
-      : "Set up your passkey once. After that, every visit asks for it.";
-    $("passkey-btn").textContent = factor ? "Use my passkey" : "Set up my passkey";
-    $("passkey-btn").onclick = async () => {
-      say("Waiting for your passkey…");
-      const r = factor
-        ? await sb.auth.mfa.webauthn.authenticate({ factorId: factor.id, webauthn: {} })
-        : await sb.auth.mfa.webauthn.register({ friendlyName: "Open Brain approval", webauthn: {} });
-      if (r.error) {
-        if (!factor) await dropUnverified("Open Brain approval");
-        say(visible(`Passkey step failed: ${r.error.message}`));
-        return;
-      }
-      await step();
-    };
-    $("passkey-btn").focus();
+    const { data: f, error: fe } = await sb.auth.mfa.listFactors();
+    if (fe) { say(visible(`Could not list your authenticators: ${fe.message}`)); return; }
+    const factor = (f?.all ?? []).find((x) => x.factor_type === "totp" && x.status === "verified");
+    show("second");
+    clearSetup("totp");
+    $("totp-cancel").hidden = !!factor;
+    second = null;
+    if (factor) {
+      $("second-text").textContent = "Type the 6-digit code your authenticator app shows for Open Brain.";
+      second = { factorId: factor.id, name: null };
+      say("");
+    } else {
+      $("second-text").textContent = "Set up your authenticator once: scan the QR code with your authenticator app " +
+        "(or save the key in your password manager), then type the 6-digit code it shows. After that, every visit " +
+        "asks for a code.";
+      const id = await enrolTotp(TOTP_NAME, "totp");
+      if (id) second = { factorId: id, name: TOTP_NAME };
+    }
+    $("totp-code").focus();
     return;
   }
   show("review");
-  await passkeys();
+  await authenticators();
   await load();
   // the kept-restricted list (full text of private entries) loads only when asked for, never at sign-in
 }
 
 async function api(path, body) {
-  // The email code alone never reaches the approve function: below aal2 (passkey not confirmed) nothing is sent
+  // The email code alone never reaches the approve function: below aal2 (no authenticator code yet) nothing is sent
   // and the caller starts again from sign-in. The database checks the same thing again.
   const { data: aal } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
   if (aal?.currentLevel !== "aal2") return { status: 403, json: {} };
@@ -92,7 +98,7 @@ async function restart() {
   await sb.auth.signOut().catch(() => {});
   show("signin");
   $("code-form").hidden = true;
-  say("Please sign in again, then confirm with your passkey.");
+  say("Please sign in again, then confirm with your authenticator code.");
 }
 
 async function load() {
@@ -245,55 +251,168 @@ function item(p, notice, approvable = true) {
   return art;
 }
 
-// Your passkeys: shown, and another one added, only once this session is at aal2 (passkey confirmed).
-const PASSKEY_NAME = "Open Brain approval";
-async function passkeys() {
+// Authenticators (TOTP factors). Friendly names are unique per user: "Open Brain approval", then "… 2", "… 3".
+const TOTP_NAME = "Open Brain approval";
+// The QR code supabase-js returns is an SVG data: URI. It is shown only as an <img> source (the CSP allows
+// img-src data:), never parsed or inserted as markup; the SVG text is percent-encoded so that it survives as a URI.
+function qrSource(uri) {
+  const s = String(uri ?? ""), comma = s.indexOf(",");
+  if (!s.startsWith("data:image/svg+xml") || comma < 0) return null;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(s.slice(comma + 1))}`;
+}
+// Enrols one TOTP factor named `name` and shows its QR code and key in the `${prefix}-…` elements. Returns the
+// factor id, or null after saying why (and removing the half-made factor).
+async function enrolTotp(name, prefix) {
+  await dropUnverified(name); // a set-up left half-way by an earlier visit
+  const { data, error } = await sb.auth.mfa.enroll({ factorType: "totp", friendlyName: name });
+  const src = qrSource(data?.totp?.qr_code);
+  if (error || !data?.id || !src || !data.totp.secret) {
+    await dropUnverified(name);
+    say(visible(`Setting up the authenticator failed: ${error?.message ?? "no QR code came back"}`));
+    return null;
+  }
+  $(`${prefix}-qr`).src = src;
+  $(`${prefix}-secret`).textContent = visible(data.totp.secret);
+  $(`${prefix}-setup`).hidden = false;
+  return data.id;
+}
+function clearSetup(prefix) {
+  $(`${prefix}-setup`).hidden = true;
+  $(`${prefix}-qr`).removeAttribute("src");
+  $(`${prefix}-secret`).textContent = "";
+  $(`${prefix}-code`).value = "";
+}
+const sixDigits = (v) => /^[0-9]{6}$/.test(v);
+// A wrong code can be typed again (the QR code already scanned stays valid); any other failure removes the
+// factor this page was setting up, so nothing half-made is left.
+const wrongCode = (e) => e?.code === "mfa_verification_failed" || /invalid totp code/i.test(e?.message ?? "");
+async function authenticators() {
   const { data: f, error } = await sb.auth.mfa.listFactors();
-  if (error) { $("passkey-count").textContent = visible(`Could not list your passkeys: ${error.message}`); return; }
-  const n = (f?.webauthn ?? []).length;
-  $("passkey-count").textContent = n === 1 ? "1 passkey is set up." : `${n} passkeys are set up.`;
+  if (error) { $("auth-count").textContent = visible(`Could not list your authenticators: ${error.message}`); return; }
+  const n = (f?.all ?? []).filter((x) => x.factor_type === "totp" && x.status === "verified").length;
+  $("auth-count").textContent = n === 1 ? "1 authenticator is set up." : `${n} authenticators are set up.`;
 }
-// A name no factor of yours already has (supabase-js needs friendly names to be unique per user).
-function nextPasskeyName(factors) {
-  const used = new Set(factors.map((x) => x.friendly_name));
+// A name no other factor of yours has (friendly names are unique per user). An unverified TOTP factor left by
+// an unfinished set-up does not count: enrolTotp removes it (exact name) before enrolling under that name.
+function nextAuthenticatorName(factors) {
+  const used = new Set(factors.filter((x) => x.factor_type !== "totp" || x.status !== "unverified").map((x) => x.friendly_name));
   let i = 2;
-  while (used.has(`${PASSKEY_NAME} ${i}`)) i++;
-  return `${PASSKEY_NAME} ${i}`;
+  while (used.has(`${TOTP_NAME} ${i}`)) i++;
+  return `${TOTP_NAME} ${i}`;
 }
-// A cancelled or failed passkey ceremony leaves the factor it enrolled unverified; remove it, so nothing piles up
-// and trying again works. Only an unverified webauthn factor with this exact name is touched.
+// Removes an unverified TOTP factor with exactly this name (one this page started and did not finish), nothing else.
 async function dropUnverified(name) {
   const { data: f } = await sb.auth.mfa.listFactors();
   for (const x of f?.all ?? []) {
-    if (x.factor_type === "webauthn" && x.status === "unverified" && x.friendly_name === name) {
+    if (x.factor_type === "totp" && x.status === "unverified" && x.friendly_name === name) {
       await sb.auth.mfa.unenroll({ factorId: x.id }).catch(() => {});
     }
   }
 }
-$("passkey-add").addEventListener("click", async () => {
+// The second step: the typed code raises this session to aal2 (or finishes the first set-up and does so).
+$("totp-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const code = $("totp-code").value.trim();
+  if (!second) { await step(); return; }
+  if (!sixDigits(code)) { say("Type the 6 digits your authenticator app shows."); $("totp-code").focus(); return; }
+  const { factorId, name } = second;
+  $("totp-btn").disabled = true;
+  try {
+    say("Checking the code…");
+    const r = await sb.auth.mfa.challengeAndVerify({ factorId, code });
+    if (r.error) {
+      $("totp-code").value = "";
+      if (wrongCode(r.error)) { say(visible(`That code did not work: ${r.error.message}. Try the code shown now.`)); return; }
+      if (name) { await dropUnverified(name); clearSetup("totp"); second = null; }
+      say(visible(`The authenticator step failed: ${r.error.message}`));
+      return;
+    }
+    second = null;
+    clearSetup("totp");
+    await step();
+  } catch (e) {
+    if (name) { await dropUnverified(name); clearSetup("totp"); second = null; }
+    say(visible(`The authenticator step failed: ${e?.message ?? e}`));
+  } finally {
+    $("totp-btn").disabled = false;
+  }
+});
+// Cancelling the first set-up removes the factor it started and signs out (the email code alone does nothing).
+$("totp-cancel").addEventListener("click", async () => {
+  if (second?.name) await dropUnverified(second.name);
+  second = null;
+  clearSetup("totp");
+  await sb.auth.signOut().catch(() => {});
+  show("signin");
+  $("code-form").hidden = true;
+  say("Set-up cancelled. Nothing was saved.");
+});
+// A backup authenticator: offered, and added, only once this session is at aal2 (authenticator code confirmed).
+let backup = null; // { factorId, name } while its code form is waiting
+$("auth-add").addEventListener("click", async () => {
   const { data: aal } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
   if (aal?.currentLevel !== "aal2") { await restart(); return; }
   const { data: f, error } = await sb.auth.mfa.listFactors();
-  if (error) { say(visible(`Could not add a passkey: ${error.message}`)); return; }
-  $("passkey-add").disabled = true;
-  const name = nextPasskeyName(f?.all ?? []);
+  if (error) { say(visible(`Could not add a backup authenticator: ${error.message}`)); return; }
+  $("auth-add").disabled = true;
+  const name = nextAuthenticatorName(f?.all ?? []);
   try {
-    say("Waiting for your new passkey…");
-    const r = await sb.auth.mfa.webauthn.register({ friendlyName: name, webauthn: {} });
+    say("Setting up a backup authenticator…");
+    const id = await enrolTotp(name, "backup");
+    if (!id) { $("auth-add").disabled = false; return; }
+    backup = { factorId: id, name };
+    say(`Scan the QR code (or save the key) for "${name}", then type its code.`);
+    $("backup-code").focus();
+  } catch (e) {
+    await dropUnverified(name);
+    clearSetup("backup");
+    $("auth-add").disabled = false;
+    say(visible(`Adding a backup authenticator failed: ${e?.message ?? e}`));
+  }
+});
+$("backup-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!backup) return;
+  const code = $("backup-code").value.trim();
+  if (!sixDigits(code)) { say("Type the 6 digits the backup authenticator shows."); $("backup-code").focus(); return; }
+  const { factorId, name } = backup;
+  $("backup-btn").disabled = true;
+  try {
+    const { data: aal } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
+    if (aal?.currentLevel !== "aal2") { await dropUnverified(name); backup = null; await restart(); return; }
+    const r = await sb.auth.mfa.challengeAndVerify({ factorId, code });
     if (r.error) {
+      $("backup-code").value = "";
+      if (wrongCode(r.error)) { say(visible(`That code did not work: ${r.error.message}. Try the code shown now.`)); return; }
       await dropUnverified(name);
-      say(visible(`Adding a passkey failed: ${r.error.message}`));
-      await passkeys();
+      backup = null;
+      clearSetup("backup");
+      $("auth-add").disabled = false;
+      say(visible(`Adding a backup authenticator failed: ${r.error.message}`));
+      await authenticators();
       return;
     }
-    await passkeys();
+    backup = null;
+    clearSetup("backup");
+    $("auth-add").disabled = false;
+    await authenticators();
     say(`Added "${name}".`);
   } catch (e) {
     await dropUnverified(name);
-    say(visible(`Adding a passkey failed: ${e?.message ?? e}`));
+    backup = null;
+    clearSetup("backup");
+    $("auth-add").disabled = false;
+    say(visible(`Adding a backup authenticator failed: ${e?.message ?? e}`));
   } finally {
-    $("passkey-add").disabled = false;
+    $("backup-btn").disabled = false;
   }
+});
+$("backup-cancel").addEventListener("click", async () => {
+  if (backup) await dropUnverified(backup.name);
+  backup = null;
+  clearSetup("backup");
+  $("auth-add").disabled = false;
+  say("Backup authenticator not added. Nothing was saved.");
 });
 $("email-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -305,9 +424,16 @@ $("email-form").addEventListener("submit", async (ev) => {
 });
 $("code-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const { error } = await sb.auth.verifyOtp({ email: $("email").value, token: $("code").value.trim(), type: "email" });
-  if (error) { say(visible(error.message)); return; }
-  await step();
+  const btn = $("code-form").querySelector("button[type=submit]");
+  if (btn.disabled) return; // a submit is already running
+  btn.disabled = true;
+  try {
+    const { error } = await sb.auth.verifyOtp({ email: $("email").value, token: $("code").value.trim(), type: "email" });
+    if (error) { say(visible(error.message)); return; }
+    await step();
+  } finally {
+    btn.disabled = false;
+  }
 });
 // The start of a calendar day in the founder's own time zone, as an ISO timestamp with its offset.
 function localMidnight(day) {
@@ -329,6 +455,11 @@ $("purge-form").addEventListener("submit", async (ev) => {
   if (r.status === 401 || r.status === 403) { await restart(); return; }
   say(visible(r.json.detail ?? r.json.error ?? `Could not delete (${r.status}).`));
 });
-$("signout").addEventListener("click", async () => { await sb.auth.signOut(); show("signin"); say("Signed out."); });
+$("signout").addEventListener("click", async () => {
+  if (backup) { await dropUnverified(backup.name); backup = null; clearSetup("backup"); $("auth-add").disabled = false; }
+  await sb.auth.signOut();
+  show("signin");
+  say("Signed out.");
+});
 
 await step();

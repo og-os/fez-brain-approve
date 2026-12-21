@@ -31,10 +31,20 @@
     </form>
   </section>
 
-  <section id="passkey" hidden aria-labelledby="passkey-h">
-    <h2 id="passkey-h">Passkey</h2>
-    <p id="passkey-text"></p>
-    <button id="passkey-btn" type="button"></button>
+  <section id="second" hidden aria-labelledby="second-h">
+    <h2 id="second-h">Authenticator code</h2>
+    <p id="second-text"></p>
+    <div id="totp-setup" hidden>
+      <img id="totp-qr" class="qr" alt="QR code for your authenticator app">
+      <p>Or add it by hand (for example in your password manager) with this key:</p>
+      <pre id="totp-secret"></pre>
+    </div>
+    <form id="totp-form">
+      <label for="totp-code">6-digit code from your authenticator app</label>
+      <input id="totp-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+      <button id="totp-btn" type="submit">Confirm</button>
+      <button id="totp-cancel" type="button" hidden>Cancel set-up</button>
+    </form>
   </section>
 
   <section id="review" hidden aria-labelledby="review-h">
@@ -77,11 +87,23 @@
       </form>
     </section>
 
-    <section id="passkeys" aria-labelledby="passkeys-h">
-      <h2 id="passkeys-h">Your passkeys</h2>
-      <p class="meta">A second passkey on another device means losing one device does not stop you approving.</p>
-      <p id="passkey-count"></p>
-      <button id="passkey-add" type="button">Add another passkey</button>
+    <section id="authenticators" aria-labelledby="authenticators-h">
+      <h2 id="authenticators-h">Your authenticators</h2>
+      <p class="meta">A backup authenticator (another app, another device, or a second entry in your password
+        manager) means losing one does not stop you approving.</p>
+      <p id="auth-count"></p>
+      <button id="auth-add" type="button">Add a backup authenticator</button>
+      <div id="backup-setup" hidden>
+        <img id="backup-qr" class="qr" alt="QR code for your backup authenticator">
+        <p>Or add it by hand (for example in your password manager) with this key:</p>
+        <pre id="backup-secret"></pre>
+        <form id="backup-form">
+          <label for="backup-code">6-digit code from the backup authenticator</label>
+          <input id="backup-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+          <button id="backup-btn" type="submit">Confirm</button>
+          <button id="backup-cancel" type="button">Cancel</button>
+        </form>
+      </div>
     </section>
 
     <button id="signout" type="button">Sign out</button>
